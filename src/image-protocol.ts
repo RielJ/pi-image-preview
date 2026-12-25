@@ -28,7 +28,7 @@ export function clientSupportsKitty(client: TmuxClient): boolean {
 }
 
 const CLIENT_FORMAT =
-	"#{session_id}\t#{client_tty}\t#{client_termtype}\t#{client_termname}";
+	"#{session_id}\t#{client_tty}\t#{client_termtype}\t#{client_termname}\t#{client_pid}";
 
 /**
  * Parses the output of one probe: the first line is this pane's session and
@@ -40,6 +40,7 @@ export function parseClients(output: string): {
 	signature: string;
 	clients: TmuxClient[];
 	windowActive: boolean;
+	kittyViewers: string[];
 } {
 	const [header = "", ...rest] = output.split("\n").map((line) => line.trim());
 	const [session = "", windowActive = "1"] = header.split("\t");
@@ -50,7 +51,12 @@ export function parseClients(output: string): {
 		const [, , termType = "", termName = ""] = row.split("\t");
 		return { termType, termName };
 	});
-	return { signature: rows.join("\n"), clients, windowActive: windowActive !== "0" };
+	return {
+		signature: rows.join("\n"),
+		clients,
+		windowActive: windowActive !== "0",
+		kittyViewers: rows.filter((_, i) => clientSupportsKitty(clients[i])),
+	};
 }
 
 /**
@@ -129,7 +135,9 @@ let epoch = 0;
 /** When a probe last saw this pane's window visible, and when we last sent image data. */
 let lastSeenVisibleAt = 0;
 let lastTransmitAt = -1;
+let kittyViewers: readonly string[] = [];
 const listeners = new Set<() => void>();
+const visibleListeners = new Set<(missedSince: number) => void>();
 
 function changed(firstProbe: boolean): void {
 	// A new epoch tells renderers to send their images again.
@@ -146,14 +154,17 @@ export function recordTmuxClients(output: string, now = Date.now()): void {
 	// tmux forwards image data only to clients that can see the pane. If data
 	// went out after the last probe that saw the window visible, it may have
 	// been dropped while the window was hidden, so send it again on return.
-	const missedWhileHidden =
-		parsed.windowActive &&
-		windowActive === false &&
-		lastTransmitAt >= lastSeenVisibleAt;
+	const becameVisible = parsed.windowActive && windowActive === false;
+	const missedSince = lastSeenVisibleAt;
+	const missedWhileHidden = becameVisible && lastTransmitAt >= missedSince;
 	signature = parsed.signature;
 	kitty = next;
 	windowActive = parsed.windowActive;
+	kittyViewers = parsed.kittyViewers;
 	if (parsed.windowActive) lastSeenVisibleAt = now;
+	if (becameVisible) {
+		for (const listener of visibleListeners) listener(missedSince);
+	}
 	if (firstProbe || clientsChanged || missedWhileHidden) changed(firstProbe);
 }
 
@@ -193,10 +204,16 @@ let probing = false;
 
 /**
  * Poll tmux once a second without blocking, and call `onChange` when the
- * viewing clients change. Returns a function that stops this listener.
+ * viewing clients change. `onVisible` runs when the pane's window is shown
+ * again; image data sent at or after `missedSince` may not have arrived.
+ * Returns a function that stops these listeners.
  */
-export function watchTmuxClients(onChange: () => void): () => void {
+export function watchTmuxClients(
+	onChange: () => void,
+	onVisible: (missedSince: number) => void = () => {},
+): () => void {
 	listeners.add(onChange);
+	visibleListeners.add(onVisible);
 	if (!timer && isInTmuxSession()) {
 		timer = setInterval(() => {
 			if (probing) return;
@@ -216,11 +233,22 @@ export function watchTmuxClients(onChange: () => void): () => void {
 	}
 	return () => {
 		listeners.delete(onChange);
+		visibleListeners.delete(onVisible);
 		if (listeners.size === 0 && timer) {
 			clearInterval(timer);
 			timer = undefined;
 		}
 	};
+}
+
+/** False while tmux shows another window, and so drops image data for this one. */
+export function isWindowVisible(): boolean {
+	return windowActive !== false;
+}
+
+/** The kitty windows viewing this pane's session. Each keeps its own images. */
+export function currentKittyViewers(): readonly string[] {
+	return kittyViewers;
 }
 
 /** Changes whenever images must be sent to the terminal again. */

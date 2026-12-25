@@ -1,20 +1,36 @@
 import {
 	Container,
 	getCapabilities,
+	getCellDimensions,
+	getPngDimensions,
 	Image,
+	type ImageDimensions,
+	imageFallback,
+	type ImageOptions,
+	type ImageTheme,
 	setCapabilities,
 	type TerminalCapabilities,
+	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import {
+	currentKittyViewers,
 	detectImageProtocol,
 	imageEpoch,
 	isInTmuxSession,
+	isWindowVisible,
 	watchTmuxClients,
 } from "./image-protocol.ts";
+import {
+	ImageQueue,
+	type PrepareImage,
+	type QueuedImage,
+	type Size,
+} from "./image-queue.ts";
 import {
 	allocateImageId,
 	buildPlaceholderRow,
 	transmitImageWithPlaceholder,
+	updatePlacement,
 } from "./kitty-placeholder.ts";
 
 /**
@@ -26,23 +42,22 @@ import {
  * While every client viewing this pane speaks kitty, this module sets
  * `images: "kitty"` so pi builds its images exactly as in kitty or Rex, and
  * patches Image.render to swap the direct placement for Unicode placeholders,
- * which tmux stores as pane text. When another client views the pane (a phone
- * over SSH), pi's own capabilities come back and images fall back to text.
- * Outside tmux, or when pi-tui already draws images, nothing changes.
+ * which tmux stores as pane text. Images are shrunk and sent in the background
+ * (see image-queue.ts); until then a text line holds their place. When another
+ * client views the pane (a phone over SSH), pi's own capabilities come back and
+ * images fall back to text.
+ *
+ * Where pi-tui already draws kitty images (outside tmux), it keeps doing so.
+ * Only the data changes: pi gets a small PNG made in the background, instead of
+ * converting every full-size photo while it draws the first frame.
  */
 
 type ImageInternals = {
 	base64Data: string;
 	mimeType: string;
-	pngData?: string;
-	cachedLines?: string[];
-	cachedWidth?: number;
-};
-
-type InlineState = {
-	key: string;
-	lines: string[];
-	imageId: number;
+	dimensions: ImageDimensions;
+	theme: ImageTheme;
+	options: ImageOptions;
 };
 
 type Renderable = { render(width: number): string[] };
@@ -54,7 +69,8 @@ type Redrawable = {
 };
 
 const PATCHED = Symbol.for("pi-image-preview.inline-images");
-const states = new WeakMap<object, InlineState>();
+/** Lines per component, so an unchanged image returns the same array. */
+const rendered = new WeakMap<object, { key: string; lines: string[] }>();
 
 /** Reads `c=` and `r=` from the kitty sequence pi-tui produced. */
 export function parsePlacementSize(
@@ -76,74 +92,129 @@ export function placeholderLines(
 	);
 }
 
-function renderDirect(
+/**
+ * Asks pi-tui for the cell size without giving it the image, so it neither
+ * converts nor encodes the full-size data.
+ */
+function measure(
 	image: ImageInternals,
+	png: string | undefined,
 	original: RenderFn,
-	self: Renderable,
+	imageId: number,
 	width: number,
-): string[] {
-	const lines = original.call(self, width);
-	// pi-tui's cache now holds direct-placement lines; drop them so its own
-	// path never returns them after the override ends.
-	image.cachedLines = undefined;
-	image.cachedWidth = undefined;
-	return lines;
+): Size | null {
+	let { widthPx, heightPx } = image.dimensions;
+	const shown = png ? getPngDimensions(png.slice(0, 64)) : null;
+	// Conversion applies EXIF rotation, which can swap the sides. A shrunk image
+	// can round to a square, which says nothing about rotation.
+	if (
+		shown &&
+		(widthPx - heightPx) * (shown.widthPx - shown.heightPx) < 0
+	) {
+		[widthPx, heightPx] = [heightPx, widthPx];
+	}
+	// One byte of data: pi-tui treats an empty string as "no image".
+	const probe = new Image(
+		"AA==",
+		"image/png",
+		image.theme,
+		{ ...image.options, imageId },
+		{ widthPx, heightPx },
+	);
+	return parsePlacementSize(original.call(probe, width)[0] ?? "");
 }
 
 function renderInline(
-	this: Renderable,
+	self: Renderable,
+	queue: ImageQueue,
 	original: RenderFn,
 	width: number,
 ): string[] {
 	// SAFETY: only installed on Image.prototype; pi-tui's Image keeps these as
 	// TypeScript-private fields, which are plain properties at runtime.
-	const image = this as unknown as ImageInternals;
-	const key = `${width}:${imageEpoch()}`;
-	const previous = states.get(this);
-	if (previous?.key === key) return previous.lines;
+	const image = self as unknown as ImageInternals;
+	const queued = queue.get({
+		type: "image",
+		data: image.base64Data,
+		mimeType: image.mimeType,
+	});
+	const cell = getCellDimensions();
+	const keyNow = () =>
+		`${width}:${imageEpoch()}:${cell.widthPx}x${cell.heightPx}:${queued.version}`;
+	const previous = rendered.get(self);
+	if (previous?.key === keyNow()) return previous.lines;
 
-	const direct = renderDirect(image, original, this, width);
-	const size = direct[0] ? parsePlacementSize(direct[0]) : null;
-	const data = image.mimeType === "image/png" ? image.base64Data : image.pngData;
-	// No size means pi-tui fell back to text (for example, no PNG converter).
-	if (!size || !data) return direct;
+	const size = measure(image, queued.png, original, queued.imageId, width);
+	if (size) queue.request(queued, size);
 
-	const imageId = sendOnce(data, size.columns, size.rows, previous?.imageId);
-	const lines = placeholderLines(imageId, size.columns, size.rows);
-	states.set(this, { key, lines, imageId });
+	const lines =
+		size && queued.sent
+			? placeholderLines(queued.imageId, size.columns, size.rows)
+			: textLines(image, queued, size, width);
+	rendered.set(self, { key: keyNow(), lines });
 	return lines;
 }
 
-type Sent = { imageId: number; epoch: number; columns: number; rows: number };
+/** The line shown while an image loads, or in its place if it can't be shown. */
+function textLines(
+	image: ImageInternals,
+	queued: QueuedImage,
+	size: Size | null,
+	width: number,
+): string[] {
+	const label = imageFallback(
+		image.mimeType,
+		image.dimensions,
+		image.options.filename,
+	);
+	const loading = size && !queued.failed;
+	const text = loading ? `${label} loading…` : label;
+	const lines = [truncateToWidth(image.theme.fallbackColor(text), width)];
+	// Keep the space the image will take, so the chat doesn't jump.
+	while (loading && lines.length < size.rows) lines.push("");
+	return lines;
+}
 
-/**
- * Image data already in kitty, by base64 payload. pi rebuilds its Image
- * components on every invalidate, so without this each redraw would send
- * every transcript image again under a new ID and leave the old ones behind.
- */
-const sent = new Map<string, Sent>();
+/** The small image pi-tui draws in place of each full-size one. */
+const substitutes = new WeakMap<object, { image: Image; cell: string }>();
 
-function sendOnce(
-	data: string,
-	columns: number,
-	rows: number,
-	fallbackId: number | undefined,
-): number {
-	const epoch = imageEpoch();
-	const known = sent.get(data);
-	if (
-		known &&
-		known.epoch === epoch &&
-		known.columns === columns &&
-		known.rows === rows
-	) {
-		return known.imageId;
+function renderNative(
+	self: Renderable,
+	queue: ImageQueue,
+	original: RenderFn,
+	width: number,
+): string[] {
+	// SAFETY: see renderInline.
+	const image = self as unknown as ImageInternals;
+	const queued = queue.get({
+		type: "image",
+		data: image.base64Data,
+		mimeType: image.mimeType,
+	});
+	if (!queued.sent) {
+		const size = measure(image, undefined, original, queued.imageId, width);
+		if (size) queue.request(queued, size);
+		if (!queued.sent) return textLines(image, queued, size, width);
 	}
-	// Re-sending under the same ID replaces the image in kitty.
-	const imageId = known?.imageId ?? fallbackId ?? allocateImageId();
-	transmitImageWithPlaceholder(data, imageId, columns, rows);
-	sent.set(data, { imageId, epoch, columns, rows });
-	return imageId;
+
+	const { widthPx, heightPx } = getCellDimensions();
+	const cell = `${widthPx}x${heightPx}`;
+	let substitute = substitutes.get(self);
+	if (!substitute) {
+		const small = new Image(
+			queued.png ?? "",
+			"image/png",
+			image.theme,
+			image.options,
+		);
+		substitute = { image: small, cell };
+		substitutes.set(self, substitute);
+	} else if (substitute.cell !== cell) {
+		substitute.image.invalidate();
+		substitute.cell = cell;
+	}
+	// pi-tui caches these lines, and sends the data again only when they change.
+	return original.call(substitute.image, width);
 }
 
 // ── Redraw on client change ────────────────────────────────
@@ -214,9 +285,40 @@ function syncCapabilities(): void {
 
 // ── Install ────────────────────────────────────────────────
 
-export function installInlineImages(): () => void {
-	// pi-tui already draws images here (kitty, Ghostty, Rex outside tmux).
-	if (getCapabilities().images || !isInTmuxSession()) return () => {};
+/** For terminals where pi-tui draws kitty images itself. */
+function installNativeImages(prepare: PrepareImage): () => void {
+	// SAFETY: see installInlineImages.
+	const proto = Image.prototype as unknown as Renderable & {
+		[PATCHED]?: RenderFn;
+	};
+	if (proto[PATCHED]) return () => {};
+	const original = proto.render as RenderFn;
+	proto[PATCHED] = original;
+	const queue = new ImageQueue({
+		prepare,
+		canSend: () => true,
+		viewers: () => ["terminal"],
+		allocateId: allocateImageId,
+		redraw: () => tui?.requestRender(),
+	});
+	proto.render = function (this: Renderable, width: number) {
+		// The user can turn images off in pi's settings at any time.
+		if (getCapabilities().images !== "kitty") return original.call(this, width);
+		return renderNative(this, queue, original, width);
+	};
+	const stopCapture = captureTui();
+	return () => {
+		stopCapture();
+		proto.render = original;
+		delete proto[PATCHED];
+		queue.stop();
+	};
+}
+
+export function installInlineImages(prepare: PrepareImage): () => void {
+	const { images } = getCapabilities();
+	if (images === "kitty") return installNativeImages(prepare);
+	if (images || !isInTmuxSession()) return () => {};
 	// SAFETY: Image declares render(width): string[]; the symbol slot is ours.
 	const proto = Image.prototype as unknown as Renderable & {
 		[PATCHED]?: RenderFn;
@@ -224,14 +326,26 @@ export function installInlineImages(): () => void {
 	if (proto[PATCHED]) return () => {};
 	const original = proto.render as RenderFn;
 	proto[PATCHED] = original;
+	const queue = new ImageQueue({
+		prepare,
+		canSend: () =>
+			overriding() && isWindowVisible() && currentKittyViewers().length > 0,
+		viewers: currentKittyViewers,
+		allocateId: allocateImageId,
+		transmit: (png, id, { columns, rows }) =>
+			transmitImageWithPlaceholder(png, id, columns, rows),
+		place: (id, { columns, rows }) => updatePlacement(id, columns, rows),
+		// A resent image has the same lines, so only a full redraw repaints it.
+		redraw: (resent) => tui?.requestRender(resent),
+	});
 	proto.render = function (this: Renderable, width: number) {
 		// Not overriding means pi's own setting applies: either a native image
 		// terminal, or a non-kitty viewer (for example, a phone over SSH), where
 		// pi draws its text fallback. No delete is sent in that case, since it
 		// would reach the non-kitty client too; kitty evicts unused images on its
-		// own, and a new epoch resends them when kitty is the only viewer again.
+		// own, and a kitty window that joins later gets the images it is missing.
 		if (!overriding()) return original.call(this, width);
-		return renderInline.call(this, original, width);
+		return renderInline(this, queue, original, width);
 	};
 
 	syncCapabilities();
@@ -239,6 +353,9 @@ export function installInlineImages(): () => void {
 	const stopWatching = watchTmuxClients(() => {
 		syncCapabilities();
 		redraw();
+	}, (missedSince) => {
+		queue.forgetSentSince(missedSince);
+		queue.resume();
 	});
 	return () => {
 		stopWatching();
@@ -247,7 +364,7 @@ export function installInlineImages(): () => void {
 		saved = undefined;
 		proto.render = original;
 		delete proto[PATCHED];
-		sent.clear();
+		queue.stop();
 		redraw();
 	};
 }

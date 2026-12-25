@@ -108,6 +108,11 @@ describe("tmux client detection", () => {
 describe("inline images in tmux", () => {
 	let uninstall: () => void;
 	const writes: string[] = [];
+	const prepare = vi.fn(async () => ({
+		type: "image" as const,
+		data: pngVariant(6),
+		mimeType: "image/png",
+	}));
 
 	beforeAll(() => {
 		process.env.TMUX = "/tmp/tmux-test,1,0";
@@ -119,7 +124,7 @@ describe("inline images in tmux", () => {
 			writes.push(String(chunk));
 			return true;
 		});
-		uninstall = installInlineImages();
+		uninstall = installInlineImages(prepare);
 	});
 
 	afterAll(() => {
@@ -141,7 +146,7 @@ describe("inline images in tmux", () => {
 		expect(lines.length).toBeGreaterThan(0);
 		expect(lines.every((line) => line.includes(PLACEHOLDER))).toBe(true);
 		expect(lines.some((line) => line.includes("\x1b_G"))).toBe(false);
-		expect(writes.join("")).toMatch(/^\x1bPtmux;\x1b\x1b_Ga=T,U=1,f=100,/);
+		expect(writes.join("").startsWith("\x1bPtmux;\x1b\x1b_Ga=T,U=1,f=100,")).toBe(true);
 		expect(writes.join("")).toContain(PNG);
 	});
 
@@ -174,18 +179,65 @@ describe("inline images in tmux", () => {
 
 	it("re-sends an image when the viewers change back to kitty only", () => {
 		recordTmuxClients(probe(kittyLaptop));
-		const image = new Image(PNG, "image/png", theme);
+		const image = new Image(pngVariant(2), "image/png", theme);
 		image.render(80);
 		image.render(80);
 		expect(writes.length).toBe(1);
 
+		// kitty keeps the image, so leaving and coming back costs nothing.
 		const before = imageEpoch();
 		recordTmuxClients(probe(termuxPhone));
 		recordTmuxClients(probe(kittyLaptop));
 		expect(imageEpoch()).toBeGreaterThan(before);
+		expect(image.render(80)[0]).toContain(PLACEHOLDER);
+		expect(writes.length).toBe(1);
+	});
 
+	it("sends images again to a kitty window that has not received them", async () => {
+		recordTmuxClients(probe(`${kittyLaptop}\t100`));
+		const image = new Image(pngVariant(3), "image/png", theme);
 		image.render(80);
+		expect(writes.length).toBe(1);
+
+		// Same terminal device, new tmux client: kitty was restarted.
+		recordTmuxClients(probe(`${kittyLaptop}\t200`));
+		image.render(80);
+		await vi.waitFor(() => expect(writes.length).toBe(2));
+	});
+
+	it("shrinks a photo in the background and keeps its space meanwhile", async () => {
+		recordTmuxClients(probe(kittyLaptop));
+		prepare.mockClear();
+		const dimensions = { widthPx: 1560, heightPx: 1464 };
+		const photo = new Image("QUJD", "image/jpeg", theme, {}, dimensions);
+
+		const loading = photo.render(80);
+		expect(loading[0]).toContain("loading");
+		expect(writes).toEqual([]);
+
+		await vi.waitFor(() => expect(writes.length).toBe(1));
+		const drawn = photo.render(80);
+		expect(drawn.every((line) => line.includes(PLACEHOLDER))).toBe(true);
+		expect(drawn.length).toBe(loading.length);
+		expect(prepare).toHaveBeenCalledTimes(1);
+		expect(writes[0]).toContain(pngVariant(6));
+
+		// A new width reuses the pixels kitty has.
+		photo.render(40);
 		expect(writes.length).toBe(2);
+		expect(writes[1]).toContain("_Ga=p,U=1,");
+		expect(prepare).toHaveBeenCalledTimes(1);
+	});
+
+	it("shows text for an image that can't be converted", async () => {
+		recordTmuxClients(probe(kittyLaptop));
+		prepare.mockRejectedValueOnce(new Error("bad image"));
+		const image = new Image("REVG", "image/jpeg", theme);
+		image.render(80);
+		await vi.waitFor(() => expect(image.render(80).join("")).not.toContain("loading"));
+		expect(image.render(80)).toHaveLength(1);
+		expect(image.render(80)[0]).toContain("image/jpeg");
+		expect(writes).toEqual([]);
 	});
 
 	it("does not re-send an image pi rebuilt with the same data", () => {
@@ -196,7 +248,7 @@ describe("inline images in tmux", () => {
 		expect(rebuilt).toEqual(first);
 	});
 
-	it("re-sends after the window returns only if data went out while it was hidden", () => {
+	it("re-sends after the window returns only if data went out while it was hidden", async () => {
 		const visible = `$4\t1\n${kittyLaptop}`;
 		const hidden = `$4\t0\n${kittyLaptop}`;
 		// Start after every real transmission made by earlier tests.
@@ -214,12 +266,23 @@ describe("inline images in tmux", () => {
 			recordTmuxClients(visible, at(3000));
 			expect(imageEpoch()).toBe(quiet);
 
-			recordTmuxClients(hidden, at(4000));
-			at(4500);
+			// Sent after the last probe that saw the window: it may be lost.
+			at(3500);
 			new Image(pngVariant(1), "image/png", theme).render(80);
 			expect(writes.length).toBe(1);
+			recordTmuxClients(hidden, at(4000));
+
+			// Known to be hidden: nothing goes out until the window returns.
+			at(4500);
+			new Image(pngVariant(4), "image/png", theme).render(80);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			expect(writes.length).toBe(1);
+
 			recordTmuxClients(visible, at(5000));
 			expect(imageEpoch()).toBe(quiet + 1);
+			await vi.waitFor(() => expect(writes.length).toBe(3));
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			expect(writes.length).toBe(3);
 		} finally {
 			vi.useRealTimers();
 		}

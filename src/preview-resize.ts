@@ -29,12 +29,13 @@ export interface PreviewResizeDeps {
 export async function resizeForPreview(
 	image: ImageContent,
 	deps: PreviewResizeDeps,
+	maxDimension = PREVIEW_MAX_DIMENSION,
 ): Promise<ImageContent> {
 	try {
 		const bytes = Buffer.from(image.data, "base64");
 		const resized = await deps.resizeImage(bytes, image.mimeType, {
-			maxWidth: PREVIEW_MAX_DIMENSION,
-			maxHeight: PREVIEW_MAX_DIMENSION,
+			maxWidth: maxDimension,
+			maxHeight: maxDimension,
 			maxBytes: PREVIEW_MAX_BYTES,
 		});
 		const small = resized ?? { data: image.data, mimeType: image.mimeType };
@@ -44,4 +45,25 @@ export async function resizeForPreview(
 	} catch {
 		return image;
 	}
+}
+
+/**
+ * Chat images fill up to 60 cells, about 960 px on a high-density display.
+ * PNGs are mostly screenshots, which need that size for readable text and
+ * compress well. Photos do neither, so they are sent smaller.
+ */
+export const CHAT_SCREENSHOT_DIMENSION = 960;
+export const CHAT_PHOTO_DIMENSION = 640;
+
+/** Build the PNG shown in the transcript, or null if the image can't be read. */
+export async function resizeForChat(
+	image: ImageContent,
+	deps: PreviewResizeDeps,
+): Promise<ImageContent | null> {
+	const limit =
+		image.mimeType === "image/png"
+			? CHAT_SCREENSHOT_DIMENSION
+			: CHAT_PHOTO_DIMENSION;
+	const result = await resizeForPreview(image, deps, limit);
+	return result.mimeType === "image/png" ? result : null;
 }

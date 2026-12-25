@@ -15,6 +15,7 @@ Image preview extension for [pi coding agent](https://github.com/badlogic/pi-mon
 - **No editor conflicts** — works alongside vim mode and other editor extensions (does not use `setEditorComponent`)
 - **Screenshot integration** — automatically inlines images from screenshot tool results
 - **Chat images inside tmux** — images in the transcript (`read` results, pasted images) render inline in tmux, as they do in kitty outside tmux
+- **Image-heavy sessions stay responsive** — chat images are shrunk one at a time in the background, newest first, instead of all at once while pi draws. Inside tmux, each kitty window receives an image once
 - **Mixed clients** — when a non-kitty client (for example, a phone over SSH) views the same tmux session, images fall back to text so no kitty escape codes reach it
 
 ## Install

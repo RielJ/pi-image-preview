@@ -6,7 +6,7 @@ import {
 } from "./src/image-content.ts";
 import { registerImagePreviewExtension } from "./src/extension-runtime.ts";
 import { installInlineImages } from "./src/inline-images.ts";
-import { resizeForPreview } from "./src/preview-resize.ts";
+import { resizeForChat, resizeForPreview } from "./src/preview-resize.ts";
 import { resizeForSubmission } from "./src/submission-resize.ts";
 
 // pi bundles the WASM image resizer and PNG converter and exposes them on its
@@ -33,7 +33,9 @@ export default function (pi: any): void {
 	let uninstall: (() => void) | undefined;
 	pi.on("session_start", (_event: unknown, ctx: { hasUI?: boolean }) => {
 		if (ctx.hasUI === false || uninstall) return;
-		uninstall = installInlineImages();
+		uninstall = installInlineImages((image) =>
+			resizeForChat(image, { resizeImage, convertToPng }),
+		);
 	});
 	pi.on("session_shutdown", () => {
 		uninstall?.();

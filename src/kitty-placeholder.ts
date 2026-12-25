@@ -25,7 +25,7 @@ export function allocateImageId(): number {
 // naturally when switching panes.
 //
 // Protocol:
-// 1. Transmit image: ESC_G a=T,U=1,f=100,i=<id>,c=<cols>,r=<rows>,q=2; base64 ESC\
+// 1. Transmit image: ESC_G a=T,U=1,f=100,i=<id>,p=1,c=<cols>,r=<rows>,q=2; base64 ESC\
 // 2. Print placeholder chars with foreground color set to image_id:
 //    ESC[38;5;<id>m  <U+10EEEE><row_diac><col_diac> ... ESC[39m
 //
@@ -91,7 +91,7 @@ export function transmitImageWithPlaceholder(
 	noteImageTransmitted();
 
 	if (base64Data.length <= CHUNK_SIZE) {
-		const seq = `\x1b_Ga=T,U=1,f=100,i=${imageId},c=${columns},r=${rows},q=2;${base64Data}\x1b\\`;
+		const seq = `\x1b_Ga=T,U=1,f=100,i=${imageId},p=1,c=${columns},r=${rows},q=2;${base64Data}\x1b\\`;
 		process.stdout.write(wrapForTmux(seq));
 	} else {
 		// Chunked transfer
@@ -103,7 +103,7 @@ export function transmitImageWithPlaceholder(
 			let seq: string;
 
 			if (isFirst) {
-				seq = `\x1b_Ga=T,U=1,f=100,i=${imageId},c=${columns},r=${rows},q=2,m=1;${chunk}\x1b\\`;
+				seq = `\x1b_Ga=T,U=1,f=100,i=${imageId},p=1,c=${columns},r=${rows},q=2,m=1;${chunk}\x1b\\`;
 				isFirst = false;
 			} else if (isLast) {
 				seq = `\x1b_Gm=0;${chunk}\x1b\\`;
@@ -115,6 +115,19 @@ export function transmitImageWithPlaceholder(
 			offset += CHUNK_SIZE;
 		}
 	}
+}
+
+/**
+ * Change the cell area of an image kitty already has, without sending its data
+ * again. Reusing placement 1 replaces the area set by the transmission.
+ */
+export function updatePlacement(
+	imageId: number,
+	columns: number,
+	rows: number,
+): void {
+	const seq = `\x1b_Ga=p,U=1,i=${imageId},p=1,c=${columns},r=${rows},q=2\x1b\\`;
+	process.stdout.write(wrapForTmux(seq));
 }
 
 /**
