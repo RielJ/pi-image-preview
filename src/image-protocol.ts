@@ -10,7 +10,9 @@ import { getCapabilities, type ImageProtocol } from "@earendil-works/pi-tui";
  * Environment variables are not enough: tmux copies KITTY_WINDOW_ID into its
  * global environment, so a pane opened from an SSH client (for example Termux
  * on a phone) still claims to be kitty. Placeholders are pane text, so every
- * client sees them: draw images only when every viewing client speaks kitty.
+ * client sees them: draw images only when every viewing client speaks kitty,
+ * except clients the user listed in PI_IMAGE_PREVIEW_IGNORE_CLIENTS (they see
+ * the placeholder cells as junk but no longer turn images off for the rest).
  */
 
 export type TmuxClient = { termType: string; termName: string };
@@ -52,15 +54,44 @@ export function parseClients(output: string): {
 }
 
 /**
+ * Builds a matcher for clients the user chose to leave out of the decision,
+ * from a comma- or space-separated list of tmux termnames or termtypes
+ * (case-insensitive; a trailing `*` matches a prefix). Ignored clients still
+ * receive the placeholder text and the kitty data that tmux forwards; they
+ * just no longer turn images off for everyone else.
+ */
+export function ignoredClientMatcher(
+	list = process.env.PI_IMAGE_PREVIEW_IGNORE_CLIENTS ?? "",
+): (client: TmuxClient) => boolean {
+	const patterns = list
+		.split(/[\s,]+/)
+		.map((p) => p.toLowerCase())
+		.filter((p) => p && p !== "*");
+	if (patterns.length === 0) return () => false;
+	const matches = (pattern: string, value: string) =>
+		value !== "" &&
+		(pattern.endsWith("*")
+			? value.startsWith(pattern.slice(0, -1))
+			: value === pattern);
+	return (client) => {
+		const values = [client.termName.toLowerCase(), client.termType.toLowerCase()];
+		return patterns.some((p) => values.some((v) => matches(p, v)));
+	};
+}
+
+/**
  * The kitty decision for a set of viewing clients. With no client attached,
- * nothing is shown anyway, so keep the previous decision.
+ * nothing is shown anyway, so keep the previous decision. Clients matched by
+ * `ignored` do not veto images, but they alone never turn images on.
  */
 export function decide(
 	clients: TmuxClient[],
 	previous: boolean,
+	ignored: (client: TmuxClient) => boolean = ignoredClientMatcher(),
 ): boolean {
 	if (clients.length === 0) return previous;
-	return clients.every(clientSupportsKitty);
+	const counted = clients.filter((c) => clientSupportsKitty(c) || !ignored(c));
+	return counted.length > 0 && counted.every(clientSupportsKitty);
 }
 
 /**

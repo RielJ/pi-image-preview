@@ -4,6 +4,7 @@ import {
 	clientSupportsKitty,
 	decide,
 	detectImageProtocol,
+	ignoredClientMatcher,
 	imageEpoch,
 	isInTmuxSession,
 	parseClients,
@@ -62,6 +63,45 @@ describe("tmux client detection", () => {
 		expect(decide([kitty], false)).toBe(true);
 		expect(decide([kitty, phone], true)).toBe(false);
 		expect(decide([], true)).toBe(true);
+	});
+
+	it("lets listed clients watch without vetoing images, but never alone", () => {
+		const kitty = { termType: "kitty(0.49.2)", termName: "xterm-kitty" };
+		const phone = { termType: "", termName: "xterm-256color" };
+		const mac = { termType: "Apple_Terminal", termName: "xterm-256color" };
+		const ignorePhone = ignoredClientMatcher("XTERM-256color");
+		expect(decide([kitty, phone], false, ignorePhone)).toBe(true);
+		// Only ignored clients watching: nobody can see an image, so send none.
+		expect(decide([phone], true, ignorePhone)).toBe(false);
+		// An unlisted non-kitty viewer still vetoes.
+		const ignoreByType = ignoredClientMatcher("apple_*");
+		expect(decide([kitty, mac], false, ignoreByType)).toBe(true);
+		expect(decide([kitty, mac, phone], true, ignoreByType)).toBe(false);
+	});
+
+	it("parses the ignore list from comma- or space-separated termnames and termtypes", () => {
+		const phone = { termType: "", termName: "xterm-256color" };
+		expect(ignoredClientMatcher("")(phone)).toBe(false);
+		// A bare "*" or an empty termtype never matches by accident.
+		expect(ignoredClientMatcher("*")(phone)).toBe(false);
+		expect(ignoredClientMatcher("screen, xterm-256color")(phone)).toBe(true);
+		expect(ignoredClientMatcher("foo xterm-*")(phone)).toBe(true);
+		expect(ignoredClientMatcher("xterm")(phone)).toBe(false);
+	});
+
+	it("reads PI_IMAGE_PREVIEW_IGNORE_CLIENTS when no matcher is given", () => {
+		const saved = process.env.PI_IMAGE_PREVIEW_IGNORE_CLIENTS;
+		const kitty = { termType: "kitty", termName: "xterm-kitty" };
+		const phone = { termType: "", termName: "xterm-256color" };
+		try {
+			delete process.env.PI_IMAGE_PREVIEW_IGNORE_CLIENTS;
+			expect(decide([kitty, phone], true)).toBe(false);
+			process.env.PI_IMAGE_PREVIEW_IGNORE_CLIENTS = "xterm-256color";
+			expect(decide([kitty, phone], false)).toBe(true);
+		} finally {
+			if (saved === undefined) delete process.env.PI_IMAGE_PREVIEW_IGNORE_CLIENTS;
+			else process.env.PI_IMAGE_PREVIEW_IGNORE_CLIENTS = saved;
+		}
 	});
 });
 

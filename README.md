@@ -105,6 +105,22 @@ Inside tmux, the environment (`KITTY_WINDOW_ID`, `TERM_PROGRAM`) describes the t
 - **Any other terminal attached** — text fallback, and no kitty commands are sent
 - **Viewers change, or the window becomes visible** — pi redraws, and images are sent again to the terminals that missed them
 
+#### Keeping images for kitty when another client watches
+
+tmux has one copy of the pane text for every client, so pi cannot draw an image for one client and hide it from another. If you accept junk on the other client, list its tmux termname or termtype in `PI_IMAGE_PREVIEW_IGNORE_CLIENTS` (comma- or space-separated, case-insensitive, a trailing `*` matches a prefix) before you start pi:
+
+```bash
+# Find the names: tmux list-clients -F '#{client_termtype} #{client_termname}'
+export PI_IMAGE_PREVIEW_IGNORE_CLIENTS=xterm-256color
+```
+
+Listed clients no longer turn images off, but they still get what tmux sends to the pane:
+
+- A block of placeholder cells where the image is: U+10EEEE (no font has a glyph for it, so most terminals draw a box) with combining marks on top, in a 256-color foreground.
+- The kitty image data. Terminals that ignore APC sequences drop it. Older ones print it as text, for example Termux 0.118.1 and earlier.
+
+If only listed clients are watching, images stay off. A termname such as `xterm-256color` matches every client with that name, not only your phone.
+
 ## Development
 
 ```bash
